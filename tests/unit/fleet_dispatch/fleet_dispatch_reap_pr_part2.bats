@@ -263,3 +263,27 @@ EOF
   run pr_line "$it"
   assert_output --partial 'check out its head branch (gh pr checkout 12 -R o/game)'
 }
+
+
+# ar-9056: agent-queue set re-validates every tag the item carries, so a stale ask: tag (no such ask, or one cancelled) refused the whole
+# write that stamp_workflow_scope's tags= rode in, and own_parked_pr's `|| return 0` left the green PR with no owner and no log line.
+@test "reap: a parked green PR whose item carries a stale ask: tag is still requeued, the refused workflow-scope stamp is logged and left off (ar-9056)" {
+  local h1=1111111111111111111111111111111111111111 f
+  pr_item OPEN
+  fix_ended "$h1" PASS
+  gh_script 'printf "gh %s\n" "$*" >> "$NOTES_FIXTURE/calls.log"
+case "$*" in "api repos/o/game/pulls/12/files "*) echo .github/workflows/ci.yml; exit 0 ;; esac
+[ -s "$NOTES_FIXTURE/pr.state" ] || exit 1; cat "$NOTES_FIXTURE/pr.state"'
+  f=$(qitem review fix-crash)
+  if grep -q '^tags:' "$f"; then sed -i 's/^tags:.*/& ask:Gone9/' "$f"; else sed -i '1a tags: ask:Gone9' "$f"; fi
+  run agent-queue set fix-crash tags="ask:Gone9 needs:workflow-scope"
+  assert_failure
+  run cmd_reap
+  assert_success
+  assert_output --partial "land queue item fix-crash (PR o/game#12 green at ${h1:0:12}, try 1 of 2)"
+  # logline goes to the journal (common.bash's logger stub), not stdout
+  grep -q 'queue item fix-crash: agent-queue set refused its tags (.*), so needs:workflow-scope is not stamped' "$FLEET_DISPATCH_JOURNAL" ||
+    fail "no refused-stamp log line: $(cat "$FLEET_DISPATCH_JOURNAL")"
+  assert_equal "$(agent-queue show fix-crash --json | jq -r '[.state, .land_tries, .pr_owner] | join("|")')" "queued|1 $h1|land"
+  [[ " $(agent-queue show fix-crash --json | jq -r .tags) " != *" needs:workflow-scope "* ]] || fail "the tag landed despite the refusal"
+}
