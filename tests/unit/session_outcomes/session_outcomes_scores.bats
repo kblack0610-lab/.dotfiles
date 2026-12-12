@@ -343,10 +343,31 @@ langfuse: batch 3: 1 of 1 event(s) rejected (HTTP 200), first: e5 400 Invalid re
   [ ! -s "$BATS_TEST_TMPDIR/lf.posted" ]
 }
 
-@test "langfuse: an SO_LF_MAX_ROWS that is not a whole number refuses to run" {
-  SO_LF_MAX_ROWS=0 run "$SUBJECT" langfuse
-  assert_failure 2
-  assert_output --partial "SO_LF_MAX_ROWS='0' is not a whole number of rows"
+@test "langfuse: a hand --all sends every row past the cap, so the mark it writes never moves back (ar-4272)" {
+  lf_setup
+  mkdir -p "$SO_OUT/proj"
+  for r in 'x1 2026-10-18' 'x2 2026-10-19'; do
+    jq -cn --arg s "sess-${r% *}" --arg o "${r#* }T00:00:00Z" --argjson e "$SO_NOW" \
+      '{session_id: $s, project: "proj", observed: $o, updated_epoch: $e, prs_merged: 1, prs_closed_unmerged: 0, reverted_7d: 0}'
+  done > "$SO_OUT/proj/2026-10.jsonl"
+  SO_LF_MAX_ROWS=1 "$SUBJECT" langfuse >/dev/null
+  SO_LF_MAX_ROWS=1 "$SUBJECT" langfuse >/dev/null
+  assert_equal "$(mark)" 2026-10-19T00:00:00Z
+  : > "$BATS_TEST_TMPDIR/lf.posted"
+  SO_LF_MAX_ROWS=1 run "$SUBJECT" langfuse --all
+  assert_success
+  refute_output --partial 'left for the next run'
+  assert_equal "$(posted | jq -r .body.sessionId | sort -u | paste -sd,)" sess-x1,sess-x2
+  assert_equal "$(mark)" 2026-10-19T00:00:00Z
+}
+
+@test "langfuse: an SO_LF_MAX_ROWS that is not a whole number fails the push alone, sends nothing and keeps the mark" {
+  lf_setup
+  SO_LF_MAX_ROWS=0 run "$SUBJECT" run
+  assert_success
+  report | grep -q "langfuse: FAILED, SO_LF_MAX_ROWS='0' is not a whole number of rows"
+  [ ! -s "$BATS_TEST_TMPDIR/lf.posted" ]
+  [ -z "$(mark)" ]
 }
 
 @test "ledger: an item gets the summed cost and work time of the sessions it lists, and only a change is written" {

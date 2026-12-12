@@ -106,12 +106,13 @@ NAME=session-outcomes
 # next run, so a push always fits its step and moves the mark. 4000 is above the largest run measured
 # (3,629 rows, 2026-12-08), so a normal night goes in one push, and a backlog goes in pushes of about
 # a normal night's load (about 35k events, 5 min): 217k events at once held Langfuse's ClickHouse at
-# its CPU limit for two hours (ar-9288). Unbounded, a lost mark sent 90 days (38k rows, 278k events,
-# 21k deletes, about 50 min), ran past STEP_TIMEOUT before it moved the mark, and so started over
-# every night (ar-4272).
+# its CPU limit for two hours (ar-9288). A backlog drains at the cap less the night's new rows, about
+# 2,000 rows a night (2,049 a day, 2026-11-29 to 12-12), while the newest wait behind it. Unbounded, a
+# lost mark sent 90 days (38k rows, 278k events, 21k deletes, about 50 min), ran past STEP_TIMEOUT
+# before it moved the mark, and so started over every night (ar-4272). A hand `langfuse --all` has no
+# step to fit and sends everything.
 # mechanism: a page size that keeps one push inside its step, not a policy an operator picks; tests lower it
 LF_MAX_ROWS="${SO_LF_MAX_ROWS:-4000}"
-[[ "$LF_MAX_ROWS" =~ ^[1-9][0-9]*$ ]] || { echo "session-outcomes: SO_LF_MAX_ROWS='$LF_MAX_ROWS' is not a whole number of rows" >&2; exit 2; }
 
 LIB_DIR="${SO_LIB_DIR:-$HOME/.local/lib}"
 SCHEDULES="${SCHEDULES_SYNC:-$LIB_DIR/../bin/schedules-sync}"
@@ -988,13 +989,21 @@ lf_push() {
   mark=""
   [ "$all" = --all ] || mark="$(cat "$mark_file" 2>/dev/null)"
   since=$((NOW - LF_TTL_DAYS * 86400))
-  local cut left
+  local cut="" left max="$LF_MAX_ROWS"
   # At most LF_MAX_ROWS rows, cut after the run that reaches it: every row observed at or before the
-  # cut goes, so the mark (the newest observed sent) never splits a run.
+  # cut goes, so the mark (the newest observed sent) never splits a run. --all sends every row, so the
+  # mark it writes is the newest of all and never moves back.
+  if [ "$all" = --all ]; then
+    max=0
+  elif ! [[ "$max" =~ ^[1-9][0-9]*$ ]]; then
+    printf "langfuse: FAILED, SO_LF_MAX_ROWS='%s' is not a whole number of rows" "$max"
+    lf_push_judge "$all" "$work" "$key" "$since"
+    return 0
+  fi
   # bounded: a number, flag or timestamp
   if ! so_latest "$OUT" | jq -c --arg m "$mark" --argjson since "$since" \
     'select(.observed > $m and .updated_epoch >= $since)' > "$work/lf.due" \
-    || ! cut="$(jq -r .observed "$work/lf.due" | LC_ALL=C sort | sed -n "${LF_MAX_ROWS}p")" \
+    || { [ "$max" -gt 0 ] && ! cut="$(jq -r .observed "$work/lf.due" | LC_ALL=C sort | sed -n "${max}p")"; } \
     || ! jq -c --arg cut "$cut" 'select($cut == "" or .observed <= $cut)' "$work/lf.due" > "$work/lf.rows"; then
     echo "$NAME: langfuse: could not read $OUT" >&2
     printf 'langfuse: FAILED reading outcomes'
