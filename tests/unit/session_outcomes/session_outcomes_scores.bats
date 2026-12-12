@@ -38,6 +38,19 @@ report() { tail -1 "$AGENTCTL_STATE_DIR/session-outcomes/activity.log"; }
 
 mark() { cat "$AGENTCTL_STATE_DIR/session-outcomes/langfuse-mark" 2>/dev/null; }
 
+# lf_rows 'ID YYYY-MM-DD'... - one due outcome row per session, observed at that day's midnight,
+# with every PR measure set so a push sends 4 scores and deletes none.
+lf_rows() {
+  mkdir -p "$SO_OUT/proj"
+  for r; do
+    jq -cn --arg s "sess-${r% *}" --arg o "${r#* }T00:00:00Z" --argjson e "$SO_NOW" \
+      '{session_id: $s, project: "proj", observed: $o, updated_epoch: $e, prs_merged: 1, prs_closed_unmerged: 0, reverted_7d: 0}'
+  done > "$SO_OUT/proj/2026-10.jsonl"
+}
+
+# The sessions the push posted scores for, sorted and comma-joined.
+sent() { posted | jq -r .body.sessionId | sort -u | paste -sd,; }
+
 # lf_ingest alone, batches of 2: `curl-lf2` rejects the first event of batch 1 the way Langfuse
 # does (a zod issue list as a JSON string in `error`), and e5 in batch 3 with the list as an
 # array under a 200; or answers LF_CODE with no body. It records each body.
@@ -314,6 +327,52 @@ langfuse: batch 3: 1 of 1 event(s) rejected (HTTP 200), first: e5 400 Invalid re
   SO_NOW=$((SO_NOW + 91 * 86400)) run "$SUBJECT" langfuse --all
   assert_success
   assert_output --partial 'langfuse: nothing new'
+}
+
+@test "langfuse: a push sends at most SO_LF_MAX_ROWS rows, whole runs oldest first, and moves the mark, so a backlog drains across runs (ar-4272)" {
+  lf_setup
+  # three sessions from two runs: x1 alone at 10-18, x2 and x3 together at 10-19
+  lf_rows 'x1 2026-10-18' 'x2 2026-10-19' 'x3 2026-10-19'
+  SO_LF_MAX_ROWS=1 run "$SUBJECT" langfuse
+  assert_success
+  assert_output --partial 'langfuse: 4 score(s) for 1 session(s), 2 left for the next run (SO_LF_MAX_ROWS=1)'
+  assert_equal "$(sent)" sess-x1
+  assert_equal "$(mark)" 2026-10-18T00:00:00Z
+  # the next push takes the next run whole, past the cap, so the mark never splits a run
+  : > "$BATS_TEST_TMPDIR/lf.posted"
+  SO_LF_MAX_ROWS=1 run "$SUBJECT" langfuse
+  assert_success
+  assert_output --partial 'for 2 session(s)'
+  refute_output --partial 'left for the next run'
+  assert_equal "$(sent)" sess-x2,sess-x3
+  assert_equal "$(mark)" 2026-10-19T00:00:00Z
+  : > "$BATS_TEST_TMPDIR/lf.posted"
+  run "$SUBJECT" langfuse
+  assert_output --partial 'langfuse: nothing new'
+  [ ! -s "$BATS_TEST_TMPDIR/lf.posted" ]
+}
+
+@test "langfuse: a hand --all sends every row past the cap, so the mark it writes never moves back (ar-4272)" {
+  lf_setup
+  lf_rows 'x1 2026-10-18' 'x2 2026-10-19'
+  SO_LF_MAX_ROWS=1 "$SUBJECT" langfuse >/dev/null
+  SO_LF_MAX_ROWS=1 "$SUBJECT" langfuse >/dev/null
+  assert_equal "$(mark)" 2026-10-19T00:00:00Z
+  : > "$BATS_TEST_TMPDIR/lf.posted"
+  SO_LF_MAX_ROWS=1 run "$SUBJECT" langfuse --all
+  assert_success
+  refute_output --partial 'left for the next run'
+  assert_equal "$(sent)" sess-x1,sess-x2
+  assert_equal "$(mark)" 2026-10-19T00:00:00Z
+}
+
+@test "langfuse: an SO_LF_MAX_ROWS that is not a whole number fails the push alone, sends nothing and keeps the mark" {
+  lf_setup
+  SO_LF_MAX_ROWS=0 run "$SUBJECT" run
+  assert_success
+  report | grep -q "langfuse: FAILED, SO_LF_MAX_ROWS='0' is not a whole number of rows"
+  [ ! -s "$BATS_TEST_TMPDIR/lf.posted" ]
+  [ -z "$(mark)" ]
 }
 
 @test "ledger: an item gets the summed cost and work time of the sessions it lists, and only a change is written" {
