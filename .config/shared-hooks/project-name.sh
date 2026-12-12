@@ -194,15 +194,20 @@ project_repo_name() {
 # product whose sessions register under the repo they ran in. First
 # project -> repo name, then the `paths` reverse lookup to a checkout.
 project_repo_path() {
-  local proj="$1" map_file repo_name repo=""
-  map_file="$(project_map_file)"
-  repo_name="$(project_repo_name "$proj")"
-  if [ -f "$map_file" ] && command -v jq >/dev/null 2>&1; then
-    repo=$(jq -r --arg n "$repo_name" \
-      '.paths | to_entries[] | select(.value == $n) | .key' \
-      "$map_file" 2>/dev/null | head -1 || true)
-  fi
+  local repo=""
+  IFS= read -r repo < <(project_repo_paths "$1") || true
   printf '%s' "$repo"
+}
+
+# project_repo_paths <project> -> every checkout path `paths` maps to the project, one a line, in map
+# order. A project can span repos (unity-core and its harness), so a caller after one repo's checkout
+# reads them all, not the first (ar-9123).
+project_repo_paths() {
+  local map_file
+  map_file="$(project_map_file)"
+  [ -f "$map_file" ] && command -v jq >/dev/null 2>&1 || return 0
+  jq -r --arg n "$(project_repo_name "$1")" \
+    '.paths | to_entries[] | select(.value == $n) | .key' "$map_file" 2>/dev/null || true
 }
 
 # project_of_repos_json <repo-name>... -> {"<repo>": "<project>"} for forge repo names

@@ -221,20 +221,30 @@ so_gh_pr_files() {
 # so_pr_dir <pr ref> [project] -> the checkout a recorded PR's repo lives in, for so_pr_view: the repo
 # an <owner>/<repo>#<N> ref names, through the project map (one project spans repos: agent-runtime
 # lands in .dotfiles, .dotfiles-private and home-config), else, for a bare number, the project's own.
-# A mapped checkout none of whose remotes has the ref's repo name prints nothing, so the ref is read
-# with gh -R: the map gives a project one checkout, and a sibling repo's ref read there got a
-# same-numbered PR from that checkout's forge (ar-6805). The name alone, since a GitHub mirror's owner
-# may differ from Forgejo's (so_pr_view). Needs project-name.sh, which each caller sources.
+# Of the project's mapped checkouts, the first one with a remote of the ref's repo name; none prints
+# nothing, so the ref is read with gh -R: a sibling repo's ref read in another checkout got a
+# same-numbered PR from that checkout's forge (ar-6805), and unity-core's first checkout is not its
+# harness's (ar-9123). The name alone, since a GitHub mirror's owner may differ from Forgejo's
+# (so_pr_view). Needs project-name.sh, which each caller sources.
 so_pr_dir() {
-  local dir repo r
+  local dir repo
   [[ "$1" =~ ^[^/]+/([^/#]+)#[0-9]+$ ]] || { [ -z "$2" ] || project_repo_path "$2"; return; }
-  repo=${BASH_REMATCH[1],,}
-  dir=$(project_repo_path "$(project_of_repos_json "${BASH_REMATCH[1]}" | jq -r '.[]')")
-  [ -n "$dir" ] || return 0
-  for r in $(git -C "$dir" remote 2>/dev/null); do
-    r=$(url_repo "$(git -C "$dir" remote get-url "$r" 2>/dev/null)") r=${r,,}
-    [ "${r##*/}" != "$repo" ] || { printf '%s\n' "$dir"; return 0; }
+  repo=${BASH_REMATCH[1]}
+  while IFS= read -r dir; do
+    ! so_dir_has_repo "$dir" "$repo" || { printf '%s\n' "$dir"; return 0; }
+  done < <(project_repo_paths "$(project_of_repos_json "$repo" | jq -r '.[]')")
+}
+
+# so_dir_has_repo <dir> <repo> -> rc 0 when a remote of the checkout at <dir> has forge repo name <repo>,
+# any case and owner.
+so_dir_has_repo() {
+  local r
+  [ -n "$1" ] || return 1
+  for r in $(git -C "$1" remote 2>/dev/null); do
+    r=$(url_repo "$(git -C "$1" remote get-url "$r" 2>/dev/null)") r=${r,,}
+    [ "${r##*/}" != "${2,,}" ] || return 0
   done
+  return 1
 }
 
 # so_ledger_repo HOST/OWNER/REPO - the run ledger's name for a Forgejo repo, forgejo:OWNER/REPO

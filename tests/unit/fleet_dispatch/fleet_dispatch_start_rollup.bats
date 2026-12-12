@@ -9,6 +9,8 @@ load 'common'
 # ar-3852: a phase whose dependency has an open PR starts in a worktree cut from that PR's head.
 stacked_pair() {
   project game beta "$SANDBOX/repos/game"
+  # A real checkout of Org/game: stack_base cuts only in a checkout whose remote names the PR's repo (ar-9123).
+  git init -q "$SANDBOX/repos/game"; git -C "$SANDBOX/repos/game" remote add origin git@github.com:Org/game.git
   export AGENT_QUEUE_PR_CACHE="$SANDBOX/pr-cache"
   # gh: `pr view 7 -R Org/game --json headRefOid -q .headRefOid` and the state read answer from the fixtures.
   gh_script 'case "$*" in *headRefOid*) cat "$NOTES_FIXTURE/pr7.head" ;; *state*) echo OPEN ;; esac'
@@ -148,6 +150,39 @@ lane_event() {
   assert_output --partial "waits on after base"
   run grep -c -e "repos/tools" "$NOTES_FIXTURE/calls.log"
   assert_output 0
+}
+
+# ar-9123: validate-ar-8622-27e53e17 (agent-runtime) on a game engine harness repo's PR was cut in ~/.dotfiles,
+# since so_pr_dir read only unity-core's first mapped checkout, and no harness checkout was mapped there.
+@test "start --item of a validate item on a PR of a repo with no checkout here starts nothing; one mapped as its project's second checkout is cut there (ar-9123)" {
+  stacked_pair
+  project tools alpha "$SANDBOX/repos/tools"
+  jq '.trackers.tools.names = ["harness"]' "$DISPATCH_PROJECT_MAP" > "$SANDBOX/map" && mv "$SANDBOX/map" "$DISPATCH_PROJECT_MAP"
+  agent-queue set base open_pr=Org/harness#9
+  legacy validate-base "after: base\ntags: validate\nreview_pr: Org/harness#9" --project game "check(validate): base, Org/harness#9"
+  stub wt 'printf "%s\n" "$*" >> "$NOTES_FIXTURE/calls.log"; echo "harness-agent-1"'
+  run "$REPO_ROOT/.local/bin/fleet-dispatch" start --item validate-base
+  assert_failure
+  assert_output --partial "this host has no checkout of harness"
+  assert_not_called 'wt new'
+  [ -n "$(qitem queued validate-base)" ] || fail "validate-base left the queue"
+  # NEGATIVE CONTROL: map a harness checkout as tools' second path, after one of another repo, and it is cut there.
+  git init -q "$SANDBOX/repos/harness"; git -C "$SANDBOX/repos/harness" remote add origin https://github.com/Org/harness.git
+  jq --arg d "$SANDBOX/repos/harness" '.paths[$d] = "tools"' "$DISPATCH_PROJECT_MAP" > "$SANDBOX/map" && mv "$SANDBOX/map" "$DISPATCH_PROJECT_MAP"
+  run "$REPO_ROOT/.local/bin/fleet-dispatch" start --item validate-base
+  assert_success
+  assert_called "new --base 0123456789abcdef0123456789abcdef01234567 --server lab --detach -c $SANDBOX/repos/harness"
+}
+
+@test "start --item of a phase stacked on a PR of an unmapped repo that its own checkout holds is cut there (ar-9123)" {
+  stacked_pair
+  # Org/gamecore is no project's repo, so so_pr_dir finds no checkout; the item's own checkout names it.
+  git -C "$SANDBOX/repos/game" remote add mirror git@github.com:Org/gamecore.git
+  agent-queue set base open_pr=Org/gamecore#7
+  stub wt 'printf "%s\n" "$*" >> "$NOTES_FIXTURE/calls.log"; echo "game-agent-1"'
+  run "$REPO_ROOT/.local/bin/fleet-dispatch" start --item second
+  assert_success
+  assert_called "new --base 0123456789abcdef0123456789abcdef01234567 --server lab --detach -c $SANDBOX/repos/game"
 }
 
 @test "start --item of a stacked phase whose PR head cannot be read starts nothing and stays queued (ar-3852)" {

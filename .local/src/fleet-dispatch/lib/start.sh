@@ -67,11 +67,11 @@ worker_plan_ready() {
 # worktree is cut from, so the phase builds on its dependency's code while that PR waits for its checks; and its
 # `cwd` to that PR's checkout when it is another repo, normally only a validate item's (agent-queue holds a phase on
 # such a PR, ar-5124): the head is a commit of the PR's repo, and a validate item lands the PR from its worktree. Leaves both for an item that is not stacked. rc 1, and
-# the item stays queued, when the head cannot be read or it is stacked on several PRs (one worktree has one
-# base). agent-land merges it only after the dependency closed ok. Why: validate-ask-du3ev0 (agent-runtime), stacked on
+# the item stays queued, when the head cannot be read, it is stacked on several PRs (one worktree has one
+# base), or its PR's repo has no checkout here, neither mapped nor the item's own (ar-9123). agent-land merges it only after the dependency closed ok. Why: validate-ask-du3ev0 (agent-runtime), stacked on
 # home-config#1666, was cut in its project's repo, where wt found no such commit, and failed every pass (2026-11-27, ar-2940).
 stack_base() {
-  local on sha ref dir pk ck host=${4:-}
+  local on sha ref dir pk ck prepo host=${4:-}
   on=$(jq -r '.stacked_on // empty' <<<"$1")
   [ -n "$on" ] || return 0
   [ -z "$host" ] || { say "start: $3 is stacked on an open PR, which only a worktree here builds on; start it without --host"; return 2; }
@@ -80,6 +80,10 @@ stack_base() {
   [ $# -eq 3 ] || { say "start: ${!#} is stacked on ${on// /, }: one worktree builds on one open PR; it starts once all but one have merged"; return 1; }
   ref=${1#*=}
   dir=$(so_pr_dir "$ref" "$2")
+  # No checkout of the PR's repo here: cutting in the item's own repo fails `wt new` every pass (ar-9123).
+  prepo=""; [[ ! "$ref" =~ ^[^/]+/([^/#]+)#[0-9]+$ ]] || prepo=${BASH_REMATCH[1]}
+  [ -n "$dir" ] || [ -z "$prepo" ] || so_dir_has_repo "$cwd" "$prepo" ||
+    { say "start: $3 is stacked on $ref, and this host has no checkout of $prepo in the project map's paths; it stays queued until one is cloned and mapped"; return 1; }
   sha=$(so_pr_view "$ref" "$dir" headRefOid .headRefOid) && [ -n "$sha" ] ||
     { say "start: could not read the head of $ref, which $3 is stacked on; it stays queued"; return 1; }
   if [ -n "$dir" ] && pk=$(repo_key "$dir") && ck=$(repo_key "$cwd") && [ "$pk" != "$ck" ]; then
