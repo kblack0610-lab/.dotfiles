@@ -221,6 +221,9 @@ reap_unstuck() { [ ! -e "$DIR/stuck/$1" ] || rm -f "$DIR/stuck/$1"; }
 # wait a merged PR does not end.
 watch_wait() { [[ "$(sed -n 2p "$DIR/stuck/$1" 2>/dev/null)" == 'fix(red): '* ]]; }
 
+# land_wait <slug>: 0 while reap_stuck holds a partial settle_partial parked for its final landing (PARTIAL_LAND_TITLE).
+land_wait() { [[ "$(sed -n 2p "$DIR/stuck/$1" 2>/dev/null)" == "$PARTIAL_LAND_TITLE"* ]]; }
+
 # reap_close_ok <slug> <item json> <session> <state> <what> -> 0 once the item closed done ok. A red
 # watch item closes ok only once its watch reads OK (agent-queue watch_close_check): until then it waits
 # in review, each pass trying the close again, and after DISPATCH_ORPHAN_HOURS one row says <what> did
@@ -637,7 +640,7 @@ after_cleared_since() {
 # and it sat a week, ar-7078). A run that ends without the landing again parks for good. The first requeue moves
 # with cause partial, so its run is filed unrated; the unpark's requeue rates the parked run. Like the two below,
 # it runs inside settle_item and reads its st and it, and its set_end and requeue_blocked.
-PARTIAL_REQUEUED='its final landing' PARTIAL_PARKED='ended again without its final landing'
+PARTIAL_REQUEUED='its final landing' PARTIAL_PARKED='ended again without its final landing' PARTIAL_LAND_TITLE='chore(land): '
 settle_partial() {
   local cleared='' merged='' since head v a
   # Its final landing waits on a live validate item (agent-land validate_gate), whose session lands it:
@@ -692,7 +695,7 @@ settle_partial() {
   [[ "$head" == *"$PARTIAL_PARKED"* ]] ||
     note_add "$1" "$it" "session $2 $PARTIAL_PARKED; parked in review until its after: item or the rest of its PRs land"
   reap_stuck "$1" "$it" 0 "reaped $2: queue item $1 waits for its final landing (partial, its requeued run ended without it)" \
-    "chore(land): $(jq -r '.pr // "its PR"' <<<"$it") merged as a partial and two runs ended without the final landing; land the rest or close it"
+    "$PARTIAL_LAND_TITLE$(jq -r '.pr // "its PR"' <<<"$it") merged as a partial and two runs ended without the final landing; land the rest or close it"
 }
 
 # awaits_checks <item json> -- the run that ended handed the item off waiting on its open PR's checks (agent-land

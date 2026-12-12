@@ -534,19 +534,27 @@ row_asker() { asker_map; jq -r --arg k "$1" '.[$k] // empty' <<<"$ASKER_MAP"; }
 # partial landing left, whose marker was written since its started:, so a --repeat rerun's live session
 # is not read by an old run's marker. It works no area. Why: ar-3447 and ar-4665 held agent-runtime/watch
 # for days, and db-519 and ucp-3391 kept 35 dodginballs and playground rows 'area held by a queue item' (ar-8064).
+# Nor does a partial settle_partial parked in review (land_wait: reap read its session gone after a second run
+# ended without its final landing) whose every pr: and open_pr: is in landed_by, agent-land's record of each
+# merge (partial_waits_on's list, by its PARTIAL_REST_JQ, is empty), its marker again newer than started:. Why: ucp-4319 held
+# unity-core-playground/tests from 2026-12-07 with both PRs merged, and four rows waited on it (ar-9022).
 queue_areas() {
-  local f gone=()
+  local f k gone=()
   for f in "$DIR"/stuck/*; do
-    [ -e "$f" ] && watch_wait "${f##*/}" && gone+=("${f##*/}" "$(stat -c %Y "$f")")
+    [ -e "$f" ] || continue
+    if watch_wait "${f##*/}"; then k=watch; elif land_wait "${f##*/}"; then k=land; else continue; fi
+    gone+=("${f##*/}" "$k" "$(stat -c %Y "$f")")
   done
-  agent-queue list --json --state active 2>/dev/null | jq -r '
+  agent-queue list --json --state active 2>/dev/null | jq -r "$PARTIAL_REST_JQ"'
     def words: [(. // "" | tostring) | splits("\\s+") | select(. != "")];
     def landed: (.pr | words | length) as $n | $n > 0 and (.merged | words | length) >= $n;
+    def all_landed: any(.pr, .open_pr; words | length > 0) and (partial_rest | length) == 0;
     def in_flight: any(.branch, .pr, .open_pr; words | length > 0);
-    def marked($m): $m[.slug] as $t | $t != null and $t >= (.started // "" | tostring | try fromdateiso8601 catch 0);
-    ($ARGS.positional | [range(0; length; 2) as $i | {key: .[$i], value: (.[$i + 1] | tonumber)}] | from_entries) as $m
+    def marked($m; $k): $m[.slug] as $t | $t != null and $t.k == $k and $t.at >= (.started // "" | tostring | try fromdateiso8601 catch 0);
+    def partial: (.partial // "" | tostring) == "yes";
+    ($ARGS.positional | [range(0; length; 3) as $i | {key: .[$i], value: {k: .[$i + 1], at: (.[$i + 2] | tonumber)}}] | from_entries) as $m
     | select((.area // "") != "" and (.state != "queued" or in_flight))
-    | select((.state == "review" and (.partial // "" | tostring) != "yes" and landed and marked($m)) | not)
+    | select((.state == "review" and (if partial then all_landed and marked($m; "land") else landed and marked($m; "watch") end)) | not)
     | "\(.project)/\(.area)"' --args ${gone[@]+"${gone[@]}"} 2>/dev/null
   return 0
 }

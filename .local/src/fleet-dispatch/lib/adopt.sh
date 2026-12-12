@@ -507,12 +507,14 @@ partial_unpark() {
 # partial_waits_on <item json> -> the PRs a parked partial's final landing waits on, space-joined: those its
 # pr: and open_pr: name that landed_by does not (agent-land records each landing there). partial_rest_merged
 # reads when they have merged, partial_own_open_pr and partial_owned read which one is open, so the three
-# agree on one list. Fails when there are none.
+# agree on one list, and queue_areas reads its partial_rest def (PARTIAL_REST_JQ) to free a parked partial with none
+# left. Fails when there are none.
+PARTIAL_REST_JQ='def partial_rest: ((.landed_by // "") | split(" ") | map(sub("^[^=]*="; "") | ascii_downcase)) as $landed
+    | [((.pr // "") + " " + (.open_pr // "")) | split(" ")[] | select(. != "")] | reduce .[] as $x ([]; if index($x) then . else . + [$x] end)
+    | map(select((ascii_downcase | IN($landed[])) | not));'
 partial_waits_on() {
   local refs
-  refs=$(jq -r '((.landed_by // "") | split(" ") | map(sub("^[^=]*="; "") | ascii_downcase)) as $landed
-    | [((.pr // "") + " " + (.open_pr // "")) | split(" ")[] | select(. != "")] | reduce .[] as $x ([]; if index($x) then . else . + [$x] end)
-    | map(select((ascii_downcase | IN($landed[])) | not)) | join(" ")' <<<"$1" 2>/dev/null) && [ -n "$refs" ] || return 1
+  refs=$(jq -r "$PARTIAL_REST_JQ"' partial_rest | join(" ")' <<<"$1" 2>/dev/null) && [ -n "$refs" ] || return 1
   echo "$refs"
 }
 
