@@ -36,7 +36,7 @@ posted() { jq -c '.batch[]' "$BATS_TEST_TMPDIR/lf.posted"; }
 
 report() { tail -1 "$AGENTCTL_STATE_DIR/session-outcomes/activity.log"; }
 
-mark() { cat "$AGENTCTL_STATE_DIR/session-outcomes/langfuse-mark" 2>/dev/null; }
+mark() { cat "$SO_OUT/.langfuse/mark" 2>/dev/null; }
 
 # lf_ingest alone, batches of 2: `curl-lf2` rejects the first event of batch 1 the way Langfuse
 # does (a zod issue list as a JSON string in `error`), and e5 in batch 3 with the list as an
@@ -247,6 +247,19 @@ link_fixture() {
   assert_equal "$(mark)" 2026-10-20T00:00:00Z
 }
 
+@test "langfuse: the mark lives in the outcomes store, so a new lease holder with no local state sends nothing again (ar-9288)" {
+  lf_setup
+  "$SUBJECT" run
+  assert_equal "$(mark)" 2026-10-20T00:00:00Z
+  : > "$BATS_TEST_TMPDIR/lf.posted"
+  # the lease moved: this machine's state is empty, the synced store is not
+  rm -rf "$AGENTCTL_STATE_DIR/session-outcomes"
+  run "$SUBJECT" langfuse
+  assert_success
+  assert_output --partial 'langfuse: nothing new'
+  [ ! -s "$BATS_TEST_TMPDIR/lf.posted" ]
+}
+
 @test "langfuse: the key never appears in curl's argv" {
   lf_setup
   "$SUBJECT" run
@@ -380,7 +393,7 @@ langfuse: batch 3: 1 of 1 event(s) rejected (HTTP 200), first: e5 400 Invalid re
   assert_equal "$(posted | jq -r 'select(.body.dataType == "CATEGORICAL") | .timestamp' | sort | paste -sd,)" \
     "2026-10-19T17:00:00Z,2026-10-19T18:00:00Z"
   # its own mark: the latest verdict's epoch (11:00 at -07:00 is 18:00Z)
-  assert_equal "$(cat "$AGENTCTL_STATE_DIR/session-outcomes/langfuse-judge-mark")" "$(date -d 2026-10-19T18:00:00Z +%s)"
+  assert_equal "$(cat "$SO_OUT/.langfuse/judge-mark")" "$(date -d 2026-10-19T18:00:00Z +%s)"
 }
 
 @test "langfuse: a second run sends no judge score again, a new verdict goes alone, and no verdicts add nothing to the report" {
@@ -404,10 +417,10 @@ langfuse: batch 3: 1 of 1 event(s) rejected (HTTP 200), first: e5 400 Invalid re
   "$SUBJECT" run
   printf '%s\n' '{"project":"p","lane":"agent","key":"k4","verdict":"dispatch","rule":"fits","reason":"small","judge_call":"c4","at":"2026-10-19T12:00:00-07:00"}' >> "$SO_VERDICTS"
   printf '%s\n' '{"id":"c4","session_id":"js-4"}' >> "$AGENTCTL_CALLS"
-  local before; before="$(cat "$AGENTCTL_STATE_DIR/session-outcomes/langfuse-judge-mark")"
+  local before; before="$(cat "$SO_OUT/.langfuse/judge-mark")"
   LF_CODE=500 "$SUBJECT" run
   report | grep -q '; judge: FAILED (HTTP 500) after 0 score(s), retried next run'
-  assert_equal "$(cat "$AGENTCTL_STATE_DIR/session-outcomes/langfuse-judge-mark")" "$before"
+  assert_equal "$(cat "$SO_OUT/.langfuse/judge-mark")" "$before"
 }
 
 @test "a session gets the item PRs it landed: its landed_by pairs, or all of an item it alone worked; another session's landing is not its (ar-2779)" {
@@ -846,7 +859,7 @@ STUB
   assert_success
   refute_output --partial 'deleted'
   # 500 on delete fails and does not advance the mark
-  rm -f "$AGENTCTL_STATE_DIR/session-outcomes/langfuse-mark"
+  rm -f "$SO_OUT/.langfuse/mark"
   LF_DEL_CODE=500 run "$SUBJECT" langfuse
   assert_success
   assert_output --partial 'langfuse: FAILED (HTTP 500)'
