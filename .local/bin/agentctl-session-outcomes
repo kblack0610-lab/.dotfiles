@@ -102,6 +102,17 @@ LF_TTL_DAYS=90    # Langfuse keeps traces 90 days; a score on a session older th
 SO_VERDICTS="${SO_VERDICTS:-$(store_dir dispatch)/verdicts.jsonl}" || exit 2  # the dispatch judge's
 NAME=session-outcomes
 
+# Rows one push sends at most, whole runs oldest first (a run's rows share `observed`); the rest go
+# next run, so a push always fits its step and moves the mark. 4000 is above the largest run measured
+# (3,629 rows, 2026-12-08), so a normal night goes in one push, and a backlog goes in pushes of about
+# a normal night's load (about 35k events, 5 min): 217k events at once held Langfuse's ClickHouse at
+# its CPU limit for two hours (ar-9288). Unbounded, a lost mark sent 90 days (38k rows, 278k events,
+# 21k deletes, about 50 min), ran past STEP_TIMEOUT before it moved the mark, and so started over
+# every night (ar-4272).
+# mechanism: a page size that keeps one push inside its step, not a policy an operator picks; tests lower it
+LF_MAX_ROWS="${SO_LF_MAX_ROWS:-4000}"
+[[ "$LF_MAX_ROWS" =~ ^[1-9][0-9]*$ ]] || { echo "session-outcomes: SO_LF_MAX_ROWS='$LF_MAX_ROWS' is not a whole number of rows" >&2; exit 2; }
+
 LIB_DIR="${SO_LIB_DIR:-$HOME/.local/lib}"
 SCHEDULES="${SCHEDULES_SYNC:-$LIB_DIR/../bin/schedules-sync}"
 
@@ -957,8 +968,8 @@ gateway_push() {
 }
 
 # lf_push [--all] WORKDIR - send every session's newest row observed after the mark (all
-# of them with --all) to Langfuse, then move the mark; then the same for the judge lanes'
-# verdicts (lf_push_judge). Prints one status phrase for the run's report. Never fails the
+# of them with --all) to Langfuse, at most LF_MAX_ROWS of them, oldest runs first, then move the
+# mark past what went; then the same for the judge lanes' verdicts (lf_push_judge). Prints one status phrase for the run's report. Never fails the
 # run: the outcome rows are already written and are the record; a push that failed says so on
 # stderr and in the report, and is retried next run.
 lf_push() {
@@ -977,13 +988,19 @@ lf_push() {
   mark=""
   [ "$all" = --all ] || mark="$(cat "$mark_file" 2>/dev/null)"
   since=$((NOW - LF_TTL_DAYS * 86400))
+  local cut left
+  # At most LF_MAX_ROWS rows, cut after the run that reaches it: every row observed at or before the
+  # cut goes, so the mark (the newest observed sent) never splits a run.
   # bounded: a number, flag or timestamp
-  so_latest "$OUT" | jq -c --arg m "$mark" --argjson since "$since" \
-    'select(.observed > $m and .updated_epoch >= $since)' > "$work/lf.rows" || {
+  if ! so_latest "$OUT" | jq -c --arg m "$mark" --argjson since "$since" \
+    'select(.observed > $m and .updated_epoch >= $since)' > "$work/lf.due" \
+    || ! cut="$(jq -r .observed "$work/lf.due" | LC_ALL=C sort | sed -n "${LF_MAX_ROWS}p")" \
+    || ! jq -c --arg cut "$cut" 'select($cut == "" or .observed <= $cut)' "$work/lf.due" > "$work/lf.rows"; then
     echo "$NAME: langfuse: could not read $OUT" >&2
     printf 'langfuse: FAILED reading outcomes'
     return 0
-  }
+  fi
+  left=$(($(wc -l < "$work/lf.due") - $(wc -l < "$work/lf.rows")))
   if [ ! -s "$work/lf.rows" ]; then
     printf 'langfuse: nothing new'
   elif ! so_langfuse_events < "$work/lf.rows" > "$work/lf.events" \
@@ -995,8 +1012,9 @@ lf_push() {
     printf 'langfuse: FAILED (HTTP %s) after %s score(s), retried next run' "$LF_STATUS" "${LF_SENT:-0}"
   else
     mkdir -p "${mark_file%/*}" && jq -rs 'map(.observed) | max' "$work/lf.rows" > "$mark_file"
-    printf 'langfuse: %s score(s) for %s session(s)%s' "${LF_SENT:-0}" "$(wc -l < "$work/lf.rows")" \
-      "$([ "${LF_DELETED:-0}" -gt 0 ] && printf ', %s deleted' "$LF_DELETED")"
+    printf 'langfuse: %s score(s) for %s session(s)%s%s' "${LF_SENT:-0}" "$(wc -l < "$work/lf.rows")" \
+      "$([ "${LF_DELETED:-0}" -gt 0 ] && printf ', %s deleted' "$LF_DELETED")" \
+      "$([ "$left" -gt 0 ] && printf ', %s left for the next run (SO_LF_MAX_ROWS=%s)' "$left" "$LF_MAX_ROWS")"
   fi
   lf_push_judge "$all" "$work" "$key" "$since"
 }

@@ -316,6 +316,39 @@ langfuse: batch 3: 1 of 1 event(s) rejected (HTTP 200), first: e5 400 Invalid re
   assert_output --partial 'langfuse: nothing new'
 }
 
+@test "langfuse: a push sends at most SO_LF_MAX_ROWS rows, whole runs oldest first, and moves the mark, so a backlog drains across runs (ar-4272)" {
+  lf_setup
+  mkdir -p "$SO_OUT/proj"
+  # three sessions from two runs: x1 alone at 10-18, x2 and x3 together at 10-19
+  for r in 'x1 2026-10-18' 'x2 2026-10-19' 'x3 2026-10-19'; do
+    jq -cn --arg s "sess-${r% *}" --arg o "${r#* }T00:00:00Z" --argjson e "$SO_NOW" \
+      '{session_id: $s, project: "proj", observed: $o, updated_epoch: $e, prs_merged: 1, prs_closed_unmerged: 0, reverted_7d: 0}'
+  done > "$SO_OUT/proj/2026-10.jsonl"
+  SO_LF_MAX_ROWS=1 run "$SUBJECT" langfuse
+  assert_success
+  assert_output --partial 'langfuse: 4 score(s) for 1 session(s), 2 left for the next run (SO_LF_MAX_ROWS=1)'
+  assert_equal "$(posted | jq -r .body.sessionId | sort -u | paste -sd,)" sess-x1
+  assert_equal "$(mark)" 2026-10-18T00:00:00Z
+  # the next push takes the next run whole, past the cap, so the mark never splits a run
+  : > "$BATS_TEST_TMPDIR/lf.posted"
+  SO_LF_MAX_ROWS=1 run "$SUBJECT" langfuse
+  assert_success
+  assert_output --partial 'for 2 session(s)'
+  refute_output --partial 'left for the next run'
+  assert_equal "$(posted | jq -r .body.sessionId | sort -u | paste -sd,)" sess-x2,sess-x3
+  assert_equal "$(mark)" 2026-10-19T00:00:00Z
+  : > "$BATS_TEST_TMPDIR/lf.posted"
+  run "$SUBJECT" langfuse
+  assert_output --partial 'langfuse: nothing new'
+  [ ! -s "$BATS_TEST_TMPDIR/lf.posted" ]
+}
+
+@test "langfuse: an SO_LF_MAX_ROWS that is not a whole number refuses to run" {
+  SO_LF_MAX_ROWS=0 run "$SUBJECT" langfuse
+  assert_failure 2
+  assert_output --partial "SO_LF_MAX_ROWS='0' is not a whole number of rows"
+}
+
 @test "ledger: an item gets the summed cost and work time of the sessions it lists, and only a change is written" {
   queue_stub
   mkdir -p "$SO_OUT/proj"
