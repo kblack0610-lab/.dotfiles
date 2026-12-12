@@ -26,7 +26,10 @@
 # (judge.sh, its own mark). URL: SO_LF_URL (the private runner conf sets it). Key: the file
 # SO_LF_KEY_FILE names (the same conf), "pk-lf-...:sk-lf-...", read as a file so the fleet lease holder,
 # which has no rbw, reads it (fleet-node files lists it). With either missing the push is skipped; a failed push
-# leaves the mark where it was, so the next run sends them again.
+# leaves the mark where it was, so the next run sends them again. Both marks live in the outcomes
+# store ($OUT/.langfuse, LF_MARK_DIR), which syncs, so they follow the fleet lease: kept in this
+# machine's state, the new holder had none and pushed 90 days of scores at once, which held
+# Langfuse's ClickHouse at its CPU limit for two hours (ar-9288).
 # A row is the session's whole card: the registry's cost, tokens and models, the transcript's
 # counts, agent-panel's time use, and `fleet-bench stats` as delivery (time per stage, nudges,
 # escalations, merged PRs with their lines and CI reds), read once per run. The account is the
@@ -98,6 +101,7 @@ LF_URL="${SO_LF_URL:-}"   # set by the private runner conf; this repo is public
 LF_KEY_FILE="${SO_LF_KEY_FILE:-}"   # set by the private runner conf, as LF_URL
 # systemd's EnvironmentFile expands nothing, so the conf writes ~/...: expand that leading ~/ (agent-usage langfuse does too).
 LF_KEY_FILE="${LF_KEY_FILE/#\~\//"$HOME"/}"
+LF_MARK_DIR="$OUT/.langfuse"   # the push marks; a dot dir, so no reader of $OUT/*/*.jsonl sees it
 LF_TTL_DAYS=90    # Langfuse keeps traces 90 days; a score on a session older than that has nothing to point at
 SO_VERDICTS="${SO_VERDICTS:-$(store_dir dispatch)/verdicts.jsonl}" || exit 2  # the dispatch judge's
 NAME=session-outcomes
@@ -964,7 +968,7 @@ gateway_push() {
 lf_push() {
   local all="$1" work="$2" key mark since
   local mark_file
-  mark_file="$(proof_state_dir)/$NAME/langfuse-mark"
+  mark_file="$LF_MARK_DIR/mark"
   if [ -z "$LF_URL" ]; then
     printf 'langfuse: no URL (SO_LF_URL)'
     return 0
@@ -1006,7 +1010,7 @@ lf_push() {
 # and nothing when there was no verdict to send.
 lf_push_judge() {
   local all="$1" work="$2" key="$3" since="$4" mark_file mark=0
-  mark_file="$(proof_state_dir)/$NAME/langfuse-judge-mark"
+  mark_file="$LF_MARK_DIR/judge-mark"
   [ "$all" = --all ] || mark="$(cat "$mark_file" 2>/dev/null || echo 0)"
   judge_verdicts "$SO_ASKS" "$SO_VERDICTS" |
     judge_langfuse_events "$AGENTCTL_CALLS" "$since" "${mark:-0}" > "$work/jv.events" 2>/dev/null || {
