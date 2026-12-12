@@ -425,6 +425,56 @@ langfuse: batch 3: 1 of 1 event(s) rejected (HTTP 200), first: e5 400 Invalid re
   assert_equal "$(field c '[.prs[] | "\(.number) \(.state)"] | join(",")')" '12 MERGED'
 }
 
+# rows SESSION-LETTER - how many outcome rows that session has.
+rows() { cat "$SO_OUT"/*/*.jsonl | jq -s --arg s "sess-$1" 'map(select(.session_id == $s)) | length'; }
+
+@test "a session that landed an item it is not on gets the landed PR, not the item (ar-9125)" {
+  # NEGATIVE CONTROL: before ar-9125 only an item's sessions: were walked, so a validate session that landed its parent got no PR (166 of 233 missing in 7 days).
+  queue_stub
+  jq -cn '{slug: "parent", sessions: "sess-a", pr: "o/r#12", landed_by: "sess-c=o/r#12"}' > "$SANDBOX/items.jsonl"
+  run "$SUBJECT" run
+  assert_success
+  assert_equal "$(field c '[.prs[].number] | join(" ")')" '12'
+  assert_equal "$(field c '.items | length')" '0'
+  assert_equal "$(field a '[.prs[].number] | join(" ")')" '10'
+}
+
+@test "a session observed before its agent-land landing is observed again once the queue records the PR, and only once (ar-9125)" {
+  # NEGATIVE CONTROL: before ar-9125 the second run was NOOP: a session that lands and winds down in one turn has no Stop after the merge, so its row kept no PR until it turned final.
+  queue_stub
+  jq -cn '{slug: "lands", sessions: "sess-c"}' > "$SANDBOX/items.jsonl"
+  run "$SUBJECT" run
+  assert_success
+  assert_equal "$(field c '[.prs[].number] | join(" ")')" ''
+  jq -cn '{slug: "lands", sessions: "sess-c", pr: "o/r#12", landed_by: "sess-c=o/r#12"}' > "$SANDBOX/items.jsonl"
+  run "$SUBJECT" run
+  assert_success
+  assert_equal "$(rows c)" 2
+  assert_equal "$(rows a)" 1
+  assert_equal "$(field c '[.prs[] | "\(.number) \(.state)"] | join(",")')" '12 MERGED'
+  assert_equal "$(field c '.landed | join(" ")')" 'o/r#12'
+  run "$SUBJECT" run
+  assert_success
+  assert_equal "$(outcome)" NOOP
+  assert_equal "$(rows c)" 2
+}
+
+@test "a row from before the landed field is due again only when its prs lack the landed PR by repo name and number (ar-9125)" {
+  # b's row keys #11 under the repo's old owner (a moved repo); c's has no PR at all.
+  queue_stub
+  jq -cn '{slug: "both", sessions: "sess-b sess-c", landed_by: "sess-b=o/r#11 sess-c=o/r#12"}' > "$SANDBOX/items.jsonl"
+  mkdir -p "$SO_OUT/proj"
+  for s in b c; do
+    jq -cn --arg s "sess-$s" --argjson u "$STOP" '{session_id: $s, project: "proj", updated_epoch: $u, final: false,
+        prs: (if $s == "sess-b" then [{repo: "Old/R", number: 11, state: "MERGED"}] else [] end)}'
+  done > "$SO_OUT/proj/2026-10.jsonl"
+  run "$SUBJECT" run
+  assert_success
+  assert_equal "$(rows b)" 1
+  assert_equal "$(rows c)" 2
+  assert_equal "$(field c '[.prs[].number] | join(" ")')" '12'
+}
+
 @test "a trainee item with no landed_by credits its PR to the trainee session before the reviewer's, the run that left the diff, not the reviewer that landed it (ar-4750)" {
   # NEGATIVE CONTROL: before ar-4750 a two-session item with no landed_by credited neither session, so an approved trainee diff read as nothing landed.
   queue_stub

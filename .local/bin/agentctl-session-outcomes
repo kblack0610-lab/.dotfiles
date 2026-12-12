@@ -133,7 +133,7 @@ queue_since() {
   jq -rs --argjson now "$NOW" '(map(.updated | numbers) | min // $now) - 7 * 86400 | strftime("%Y-%m-%d")' "$1" 2>/dev/null
 }
 
-# queue_index FILE - what the queue knows of each session, {"<sid>": {agent, pr, items, iprojects, refs, landed}}: the
+# queue_index FILE - what the queue knows of each session, {"<sid>": {agent, pr, items, iprojects, refs, landed}} (landed alone for one only in `landed_by`): the
 # work items whose `sessions:` list it (the ledger join every reader of a row uses; a session can work
 # several), their projects (the queue's project_credit, so a session in the dotfiles checkout that ran
 # an agent-runtime item counts for agent-runtime), the harness it ran on, for a headless harness
@@ -142,7 +142,9 @@ queue_since() {
 # (one landed before ar-2779), or, for an item a trainee ran, its last trainee session (the one before the batch review's, which is last): the trainee run left the
 # diff and the reviewer session landed it, so with no landed_by neither was credited (ar-4750: 1 landed of 36
 # approved diffs). A trainee item is one the run type judged by trainee-review claims (its item_match, run-types.json). A transcript that ran agent-land in the background, or cut the PR URL
-# with `| tail`, names no PR (SO_PR_JQ), so before this its merge went uncredited.
+# with `| tail`, names no PR (SO_PR_JQ), so before this its merge went uncredited. A session that landed
+# an item without being on its `sessions:` (a validate session landing its parent) gets only `landed`,
+# not the item: before ar-9125 it got nothing, 166 of the 233 landed PRs missing from 7 days of outcomes.
 # SINCE (a day) is the oldest done day read: `list --state all` alone reads today's done items only,
 # so a session observed a day after its item closed had no items and no class (2026-11-25: 15 of
 # agy:hydrogen's 18 landed trainee items read unclassed, so no trainee class could reach its bars).
@@ -150,16 +152,19 @@ queue_since() {
 queue_index() {
   local tm
   tm=$(run_type_get "$(run_type_by_judge trainee-review)" item_match) || { printf '{}' > "$1"; return 1; }
-  "$QUEUE" list --json --state all ${2:+--since "$2"} 2>/dev/null | jq -cn 'reduce (inputs | select(.sessions) | . as $i
-      | (.sessions | split(" "))[] | {s: ., i: $i}) as $x ({};
-        .[$x.s] = {agent: $x.i.agent, pr: $x.i.pr, items: ((.[$x.s].items // []) + [$x.i.slug]),
+  "$QUEUE" list --json --state all ${2:+--since "$2"} 2>/dev/null | jq -cn 'reduce (inputs | select(.sessions or .landed_by) | . as $i
+      | (.sessions // "" | split(" ") | map(select(. != ""))) as $on
+      | ($on + ([.landed_by // "" | split(" ")[] | select(test("^[^=]+=")) | split("=")[0]] - $on | unique))[]
+      | {s: ., i: $i, on: (. as $s | $on | index($s) != null)}) as $x ({};
+        .[$x.s] = (.[$x.s] // {}) + (if $x.on | not then {} else
+                  {agent: $x.i.agent, pr: $x.i.pr, items: ((.[$x.s].items // []) + [$x.i.slug]),
                    iprojects: ((.[$x.s].iprojects // []) + [$x.i.project // empty | select(. != "")] | unique),
-                   refs: ((.[$x.s].refs // []) + [{row: ($x.i.row // ""), type: ($x.i.type // "")}]),
-                   landed: ((.[$x.s].landed // []) + (($x.s + "=") as $k
+                   refs: ((.[$x.s].refs // []) + [{row: ($x.i.row // ""), type: ($x.i.type // "")}])} end)
+                 + {landed: ((.[$x.s].landed // []) + (($x.s + "=") as $k
                      | if ($x.i.landed_by // "") != "" then [$x.i.landed_by | split(" ")[] | select(startswith($k)) | ltrimstr($k)]
                        elif ($x.i.sessions | split(" ") | unique | length) == 1 then ($x.i.pr // "" | tostring | split(" "))
                        elif ($x.i | ('"$tm"')) and $x.s == ($x.i.sessions | split(" ") | .[-2]) then ($x.i.pr // "" | tostring | split(" "))
-                       else [] end))})' > "$1" && return 0
+                       else [] end) | map(select(test("^[^#]+/[^#]+#[0-9]+$"))))})' > "$1" && return 0
   printf '{}' > "$1"
   return 1
 }
@@ -200,25 +205,37 @@ HARNESS_DEF='def harness_of($i):
 # The harness map as JSON, {} when there is none.
 harness_map() { { [ -r "$HARNESSES" ] && jq -c . "$HARNESSES"; } 2>/dev/null || echo '{}'; }
 
-# due_rows SEEN ALL - stdin: registry-shaped lines; stdout: those due an observation, with final,
-# rework_settled and the prior class and harness. A session id on two lines (it moved project
-# mid-life) takes the newest Stop.
+# due_rows SEEN ALL LANDED - stdin: registry-shaped lines; stdout: those due an observation, with final,
+# rework_settled, the prior class, harness and landed, and queue_landed, the PRs the queue (LANDED, a
+# queue_index file) credits the session with. A session id on two lines (it moved project mid-life)
+# takes the newest Stop. A seen session the queue credits with a PR its last row lacks is due again:
+# one that lands and winds down in one turn has no Stop after the merge, so its row was written before
+# agent-land recorded the PR (ar-9125). Its last row's `landed` says which refs it was observed with;
+# a row from before that field is matched by repo name and number in its prs, as a moved repo's
+# PR is keyed under its new owner. The refs that made it due go into its next row's `landed`, so it
+# is due once per new landing, whatever the PR store says of the PR.
 due_rows() {
   # bounded: a numeric setting
   jq -cnR --slurpfile seen "$1" --argjson now "$NOW" --argjson days "$FINAL_DAYS" \
-      --argjson vdays "$SO_REWORK_VERIFY_DAYS" --slurpfile all <(printf '%s\n' "$2") '
+      --argjson vdays "$SO_REWORK_VERIFY_DAYS" --slurpfile all <(printf '%s\n' "$2") --slurpfile landed "${3:-/dev/null}" '
+      def name_n: ascii_downcase | capture("(?<r>[^/#]+)#(?<n>[0-9]+)$") | "\(.r)#\(.n)";
       ($seen | map({key: .session_id, value: .}) | from_entries) as $s
+      | ($landed[0] // {}) as $l
       | [inputs | fromjson? | select(type == "object" and .session_id and .updated)]
       | group_by(.session_id) | map(max_by(.updated)) | .[]
       | . + {final: (($now - .updated) >= $days * 86400),
              rework_settled: (($now - .updated) >= $vdays * 86400),
-             prior_class: ($s[.session_id].class // null), prior_system: ($s[.session_id].system // null), prior_harness: ($s[.session_id].harness // null)}
+             prior_class: ($s[.session_id].class // null), prior_system: ($s[.session_id].system // null), prior_harness: ($s[.session_id].harness // null),
+             prior_landed: ($s[.session_id].landed // null), queue_landed: ($l[.session_id].landed // [])}
       | select(($s[.session_id] // null) as $p
                | $all[0] or $p == null
                  or $p.updated_epoch != .updated
                  or ($p.final == false and .final)
                  or (($p.prs_merged // 0) > 0 and ($p.rework_settled // false) == false and .rework_settled
-                     and ($now - .updated) < ($vdays + $days) * 86400))
+                     and ($now - .updated) < ($vdays + $days) * 86400)
+                 or (if $p.landed | type == "array" then (.queue_landed - $p.landed)
+                     else ([$p.prs // [] | .[] | "\(.repo)#\(.number)" | name_n]) as $had
+                       | [.queue_landed[] | select(name_n as $k | $had | index($k) | not)] end | length > 0))
     '
 }
 
@@ -309,7 +326,8 @@ forgejo_mapped() {
 }
 
 # queue_join QUEUE_FILE ROADMAP_FILE MAPPED - stdin: due rows; stdout: each with its items, class, harness and
-# the item PRs it is credited with added to .prs. A queue ref names no host (agent-land writes <owner>/<repo>#<N>
+# the item PRs it is credited with added to .prs, and those refs, with the ones its earlier rows were observed
+# with, as .landed (due_rows reads it back). A queue ref names no host (agent-land writes <owner>/<repo>#<N>
 # for a Forgejo PR too), so one in a repo MAPPED lists is keyed host/owner/repo, as the PR store holds it.
 # so_canon_init must have run first, for SO_CANON_STORE.
 queue_join() {
@@ -324,18 +342,22 @@ queue_join() {
       | .system = (([($i.refs // [])[] | ($rm[0][.row].area // "") | select(. != "")] | first) // .prior_system)
       | .harness = harness_of($i)
       | (if .harness | IN("opencode", "codex", "agy") then $i.pr // "" | tostring | split(" ") else [] end) as $brief
-      | .prs = (((.prs // []) + [($brief + ($i.landed // []))[] | capture("^(?<repo>[^#]+/[^#]+)#(?<n>[0-9]+)$")
+      | .landed = ((.prior_landed // []) + (.queue_landed // []) + ($i.landed // []) | unique)
+      | .prs = (((.prs // []) + [($brief + (.queue_landed // []) + ($i.landed // []))[] | capture("^(?<repo>[^#]+/[^#]+)#(?<n>[0-9]+)$")
             | {repo: (if $store != "" and (.repo | test("^[^/]+/[^/]+$")) and ("\($store)/\(.repo)" | ascii_downcase | IN($mapped[0][]))
                       then "\($store)/\(.repo)" else .repo end), number: (.n | tonumber)}]) | unique)'
 }
 
 # cmd_run_due WORK ALL - the registry rows due for an observation, with the headless ones, into WORK/due.jsonl.
-# A session id can sit in two project files (it moved project mid-life); the newest Stop wins.
+# A session id can sit in two project files (it moved project mid-life); the newest Stop wins. The
+# queue's items done in the last FINAL_DAYS days (WORK/landed.json) say which seen sessions landed a
+# PR since their last row; an unreadable queue makes none due for that, and a later run catches up.
 cmd_run_due() {
   local work="$1" all="$2"
+  queue_index "$work/landed.json" "$(date -u -d "@$((NOW - FINAL_DAYS * 86400))" +%F)" || true
   if compgen -G "$SESSIONS/*/sessions.jsonl" >/dev/null; then
     cat "$SESSIONS"/*/sessions.jsonl
-  fi | cat - "$work/headless.jsonl" | due_rows "$work/seen.jsonl" "$all" > "$work/due.jsonl" || die_stalled "could not read the session registry"
+  fi | cat - "$work/headless.jsonl" | due_rows "$work/seen.jsonl" "$all" "$work/landed.json" > "$work/due.jsonl" || die_stalled "could not read the session registry"
 }
 
 # cmd_run_join WORK - join the due rows to the queue (items, class, harness, PRs) and key their Forgejo claims to the PR store's host.
@@ -623,7 +645,7 @@ cmd_run_links() {
         | select($last != null and ($all[0] or ($now - $last) < $band))
         | {session_id: .[0].l, project: null, harness: "claude-cloud", title: "",
            updated: $last, edits: null, prs: (map(.pr) | unique)}' "$work/linked.json" |
-      due_rows "$work/seen.jsonl" "$all" > "$work/cloud.jsonl" || die_stalled "could not read the cloud sessions"
+      due_rows "$work/seen.jsonl" "$all" "$work/landed.json" > "$work/cloud.jsonl" || die_stalled "could not read the cloud sessions"
     while IFS= read -r sid; do null_metrics "$work" "$sid"; done < <(jq -r .session_id "$work/cloud.jsonl")
     n=$((n + $(wc -l < "$work/cloud.jsonl")))
     cat "$work/cloud.jsonl" >> "$work/due.jsonl"
@@ -774,6 +796,7 @@ cmd_run_line_row_jq() {
           tokens_total: ($row.tokens.total // null),
           duration_s: ($row.duration_s // null),
           prs: (if $no_tr then null else $prs end),
+          landed: ($row.landed // []),
           prs_merged: (if $no_tr then null else ([$prs[] | select(.state == "MERGED")] | length) end),
           prs_open: (if $no_tr then null else ([$prs[] | select(.state == "OPEN")] | length) end),
           prs_closed_unmerged: (if $no_tr then null else ([$prs[] | select(.state == "CLOSED")] | length) end),
