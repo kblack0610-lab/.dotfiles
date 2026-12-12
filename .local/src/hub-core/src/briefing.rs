@@ -33,6 +33,7 @@ use crate::text::cap;
 use agent_core::fmt::usd;
 use agent_core::fmt::{age, plural};
 
+mod details;
 mod shipped;
 use shipped::*;
 
@@ -130,8 +131,10 @@ pub struct Briefing {
     pub overnight: Vec<Shown>,
     pub money: Vec<Shown>,
     pub areas: Vec<Area>,
-    /// The markdown lines under `## Details`, one note each: a blank line is the empty note.
+    /// Detail facts for the UI, without the agent document's layout.
     pub details: Vec<Shown>,
+    #[serde(skip)]
+    pub(crate) details_markdown: details::Document,
     /// What could not be read.
     pub errors: Vec<Shown>,
 }
@@ -915,92 +918,6 @@ fn headline(i: &Inputs, n: usize, d: usize) -> String {
     s
 }
 
-/// The per-runner overnight table and the lines no area carries.
-fn details(i: &Inputs, areas: &[Area]) -> Vec<String> {
-    let mut out = vec![];
-    for a in areas.iter().filter(|a| !a.details.is_empty()) {
-        out.push(format!("### {}", a.name));
-        out.push(String::new());
-        out.extend(
-            a.details
-                .iter()
-                .take(DETAILS_MAX)
-                .map(|d| format!("- {}", cap(d.full(), AREA_MAX - 2))),
-        );
-        if a.details.len() > DETAILS_MAX {
-            out.push(format!("- and {} more", a.details.len() - DETAILS_MAX));
-        }
-        out.push(String::new());
-    }
-    if let Some(runs) = &i.runs {
-        let last = newest(runs);
-        if !last.is_empty() {
-            let mut count: BTreeMap<&str, usize> = BTreeMap::new();
-            for j in runs.iter().filter(|j| j.name != SELF) {
-                *count.entry(j.name.as_str()).or_default() += 1;
-            }
-            let mut cost: BTreeMap<&str, f64> = BTreeMap::new();
-            for c in i.calls.iter().flatten() {
-                *cost.entry(c.runner.as_str()).or_default() += c.cost.unwrap_or(0.0);
-            }
-            out.push(format!("### Runners since {}", clock(i.since)));
-            out.push(String::new());
-            out.push("| Runner | Runs | Last | Ended | Spent |".into());
-            out.push("|---|---|---|---|---|".into());
-            for (name, j) in &last {
-                out.push(format!(
-                    "| {name} | {} | {} | {} | {} |",
-                    count[name],
-                    j.finished.map(clock).unwrap_or_default(),
-                    j.result,
-                    cost.get(name).map_or_else(|| "-".into(), |c| usd(*c))
-                ));
-            }
-            out.push(String::new());
-        }
-    }
-    let mut also = vec![];
-    if let Some(ws) = &i.watches {
-        let back: Vec<String> = ws
-            .iter()
-            .filter(|w| w.state == "OK" && w.since.is_some_and(|s| s >= i.since))
-            .map(|w| w.name.clone())
-            .collect();
-        if !back.is_empty() {
-            also.push(format!(
-                "Back to OK since {}: {}.",
-                clock(i.since),
-                names(&back, 6)
-            ));
-        }
-    }
-    if let Some(m) = &i.mail_stats {
-        also.push(format!("Email: {}.", m.trim().trim_end_matches('.')));
-    }
-    if !also.is_empty() {
-        out.push("### Also".into());
-        out.push(String::new());
-        out.extend(also.iter().map(|l| format!("- {}", cap(l, AREA_MAX - 2))));
-        out.push(String::new());
-    }
-    if !i.errors.is_empty() || !i.home.errors.is_empty() {
-        out.push("### Could not read".into());
-        out.push(String::new());
-        out.extend(
-            i.home
-                .errors
-                .iter()
-                .chain(&i.errors)
-                .map(|e| format!("- {}", cap(e.full(), AREA_MAX - 2))),
-        );
-        out.push(String::new());
-    }
-    while out.last().is_some_and(String::is_empty) {
-        out.pop();
-    }
-    out
-}
-
 pub fn build(i: &Inputs) -> Briefing {
     // Home lists the day's decisions apart from Needs you (`Home.decisions`); the count is what
     // needs the human now, as Home's, and the decisions are named after it.
@@ -1025,6 +942,7 @@ pub fn build(i: &Inputs) -> Briefing {
         costs(i),
     ];
     let (landed, summary) = landed(i);
+    let (details, details_markdown) = details::build(i, &areas);
     Briefing {
         at: i.now,
         since: i.since,
@@ -1040,7 +958,8 @@ pub fn build(i: &Inputs) -> Briefing {
         builds: shown(&builds(i), Shown::note),
         overnight: shown(&overnight(i), Shown::note),
         money: shown(&money_lines(i), Shown::note),
-        details: details(i, &areas).iter().map(|l| Shown::note(l)).collect(),
+        details,
+        details_markdown,
         areas,
         errors: i.home.errors.iter().chain(&i.errors).cloned().collect(),
     }
@@ -1116,14 +1035,9 @@ impl Briefing {
             let line = format!("{}: {}, {}", a.name, a.level.word(), a.line.full());
             s += &format!("- {}\n", cap(&line, AREA_MAX - 2));
         }
-        if !self.details.is_empty() {
+        if !self.details_markdown.text().is_empty() {
             s += "\n## Details\n\n";
-            s += &self
-                .details
-                .iter()
-                .map(Shown::full)
-                .collect::<Vec<_>>()
-                .join("\n");
+            s += self.details_markdown.text();
             s += "\n";
         }
         s
